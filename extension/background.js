@@ -1,3 +1,4 @@
+
 const API_BASE = "http://localhost:8000";
 const ALARM_NAME = "focusflow-poll";
 
@@ -11,7 +12,7 @@ async function apiFetch(path, token = null) {
     return text ? JSON.parse(text) : null;
   } catch { return null; }
 }
-
++
 async function getToken() {
   const { token } = await chrome.storage.local.get("token");
   return token ?? null;
