@@ -1,9 +1,5 @@
-"""
-backend/app/routers/exam.py  ← REPLACE your existing exam.py
-Full file with uninstall ping endpoint added.
-"""
 import json, secrets
-from datetime import datetime, timedelta
+from datetime import datetime
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
@@ -13,6 +9,8 @@ from ..deps import get_current_user
 from ..security import verify_password
 
 router = APIRouter(prefix="/exam", tags=["exam"])
+
+# ── Schemas ───────────────────────────────────────────────────────────────────
 
 class ExamStart(BaseModel):
     password: str
@@ -24,6 +22,7 @@ class ExamEnd(BaseModel):
 
 class ViolationReport(BaseModel):
     client_id: str
+    student_id: str | None = None      # ← NEW
     violation_type: str
     domain: str | None = None
 
@@ -38,9 +37,17 @@ class ExamActiveResponse(BaseModel):
 class ViolationOut(BaseModel):
     id: str
     client_id: str
+    student_id: str | None             # ← NEW
     violation_type: str
     domain: str | None
     timestamp: str
+
+class StudentSummary(BaseModel):      # ← NEW: per-student violation counts
+    student_id: str
+    total: int
+    tab_switches: int
+    blocked_attempts: int
+    extension_removals: int
 
 class ExamStatsResponse(BaseModel):
     exam_id: str
@@ -53,7 +60,10 @@ class ExamStatsResponse(BaseModel):
     blocked_attempts: int
     extension_removals: int
     violations: list[ViolationOut]
+    student_summary: list[StudentSummary]   # ← NEW
     supervisor_code: str
+
+# ── Helpers ───────────────────────────────────────────────────────────────────
 
 def _get_active_exam(db: Session) -> models.ExamSession | None:
     exam = (
@@ -76,8 +86,18 @@ def _remaining(exam: models.ExamSession) -> int:
     elapsed = (datetime.utcnow() - exam.start_time).total_seconds()
     return max(0, int(exam.duration_minutes * 60 - elapsed))
 
+def _display_id(v: models.ExamViolation) -> str:
+    """Show student ID if available, otherwise truncated client UUID."""
+    return v.student_id if v.student_id else v.client_id[:8] + "…"
+
+# ── Endpoints ─────────────────────────────────────────────────────────────────
+
 @router.post("/start", status_code=status.HTTP_201_CREATED)
-def start_exam(payload: ExamStart, db: Session = Depends(get_db), current_user: models.User = Depends(get_current_user)):
+def start_exam(
+    payload: ExamStart,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
     if not verify_password(payload.password, current_user.password_hash):
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Incorrect password")
     if _get_active_exam(db):
@@ -104,8 +124,10 @@ def get_active_exam(db: Session = Depends(get_db)):
     if not exam:
         return ExamActiveResponse(active=False)
     return ExamActiveResponse(
-        active=True, exam_id=exam.id, duration_minutes=exam.duration_minutes,
-        start_time=exam.start_time.isoformat(), allowed_domains=json.loads(exam.allowed_domains_json),
+        active=True, exam_id=exam.id,
+        duration_minutes=exam.duration_minutes,
+        start_time=exam.start_time.isoformat(),
+        allowed_domains=json.loads(exam.allowed_domains_json),
         remaining_seconds=_remaining(exam),
     )
 
@@ -120,21 +142,24 @@ def report_violation(payload: ViolationReport, db: Session = Depends(get_db)):
         "extension_removed": models.ViolationType.extension_removed,
     }
     v_type = type_map.get(payload.violation_type, models.ViolationType.blocked_site)
-    db.add(models.ExamViolation(exam_id=exam.id, client_id=payload.client_id, violation_type=v_type, domain=payload.domain))
+    db.add(models.ExamViolation(
+        exam_id=exam.id,
+        client_id=payload.client_id,
+        student_id=payload.student_id,       # ← NEW
+        violation_type=v_type,
+        domain=payload.domain,
+    ))
     db.commit()
 
 @router.get("/uninstall-ping")
-def uninstall_ping(client_id: str, exam_id: str, db: Session = Depends(get_db)):
-    """
-    Chrome opens this URL automatically when the extension is uninstalled.
-    Must be GET — Chrome navigates to setUninstallURL as a browser page request.
-    """
+def uninstall_ping(client_id: str, exam_id: str, student_id: str | None = None, db: Session = Depends(get_db)):
     exam = db.get(models.ExamSession, exam_id)
     if not exam or exam.status != models.ExamStatus.active:
         return {"logged": False}
     db.add(models.ExamViolation(
         exam_id=exam_id,
         client_id=client_id,
+        student_id=student_id,               # ← NEW
         violation_type=models.ViolationType.extension_removed,
         domain=None,
     ))
@@ -146,15 +171,31 @@ def exam_stats(db: Session = Depends(get_db), current_user: models.User = Depend
     exam = _get_active_exam(db)
     if not exam:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "No active exam")
+
     violations = (
         db.query(models.ExamViolation)
         .filter(models.ExamViolation.exam_id == exam.id)
         .order_by(models.ExamViolation.timestamp.desc())
         .all()
     )
+
+    # Per-student summary
+    student_map: dict[str, StudentSummary] = {}
+    for v in violations:
+        key = v.student_id if v.student_id else v.client_id[:8] + "…"
+        if key not in student_map:
+            student_map[key] = StudentSummary(student_id=key, total=0, tab_switches=0, blocked_attempts=0, extension_removals=0)
+        s = student_map[key]
+        s.total += 1
+        if v.violation_type == models.ViolationType.tab_switch:        s.tab_switches += 1
+        elif v.violation_type == models.ViolationType.blocked_site:    s.blocked_attempts += 1
+        elif v.violation_type == models.ViolationType.extension_removed: s.extension_removals += 1
+
     return ExamStatsResponse(
-        exam_id=exam.id, duration_minutes=exam.duration_minutes,
-        start_time=exam.start_time.isoformat(), remaining_seconds=_remaining(exam),
+        exam_id=exam.id,
+        duration_minutes=exam.duration_minutes,
+        start_time=exam.start_time.isoformat(),
+        remaining_seconds=_remaining(exam),
         allowed_domains=json.loads(exam.allowed_domains_json),
         total_violations=len(violations),
         tab_switches=sum(1 for v in violations if v.violation_type == models.ViolationType.tab_switch),
@@ -164,12 +205,14 @@ def exam_stats(db: Session = Depends(get_db), current_user: models.User = Depend
             ViolationOut(
                 id=v.id,
                 client_id=v.client_id[:8] + "…",
+                student_id=v.student_id,
                 violation_type=v.violation_type.value,
                 domain=v.domain,
                 timestamp=v.timestamp.isoformat(),
             )
             for v in violations
         ],
+        student_summary=list(student_map.values()),
         supervisor_code=exam.supervisor_code,
     )
 

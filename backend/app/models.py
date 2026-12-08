@@ -134,38 +134,39 @@ class OnlinePresence(Base):
 
 class ExamStatus(str, enum.Enum):
     active = "active"
-    ended = "ended"
+    ended  = "ended"
 
 
 class ExamSession(Base):
     __tablename__ = "exam_sessions"
 
-    id = Column(String, primary_key=True, default=gen_uuid)
-    supervisor_code = Column(String, nullable=False)
-    duration_minutes = Column(Integer, nullable=False)
+    id                   = Column(String, primary_key=True, default=gen_uuid)
+    supervisor_code      = Column(String, nullable=False)
+    duration_minutes     = Column(Integer, nullable=False)
     allowed_domains_json = Column(String, nullable=False)
-    status = Column(Enum(ExamStatus), default=ExamStatus.active)
-    start_time = Column(DateTime, default=datetime.utcnow)
-    end_time = Column(DateTime, nullable=True)
-    created_by_user_id = Column(String, ForeignKey("users.id"), nullable=False)
+    status               = Column(Enum(ExamStatus), default=ExamStatus.active)
+    start_time           = Column(DateTime, default=datetime.utcnow)
+    end_time             = Column(DateTime, nullable=True)
+    created_by_user_id   = Column(String, ForeignKey("users.id"), nullable=False)
 
     violations = relationship("ExamViolation", back_populates="exam", cascade="all, delete-orphan")
 
 
 class ViolationType(str, enum.Enum):
-    blocked_site = "blocked_site"
-    tab_switch = "tab_switch"
-    extension_removed = "extension_removed"  # logged when student removes extension
+    blocked_site      = "blocked_site"
+    tab_switch        = "tab_switch"
+    extension_removed = "extension_removed"
 
 
 class ExamViolation(Base):
     __tablename__ = "exam_violations"
 
-    id = Column(String, primary_key=True, default=gen_uuid)
-    exam_id = Column(String, ForeignKey("exam_sessions.id"), nullable=False)
-    client_id = Column(String, nullable=False)
+    id             = Column(String, primary_key=True, default=gen_uuid)
+    exam_id        = Column(String, ForeignKey("exam_sessions.id"), nullable=False)
+    client_id      = Column(String, nullable=False)
+    student_id     = Column(String, nullable=True)   # ← NEW: e.g. "20234893"
     violation_type = Column(Enum(ViolationType), nullable=False)
-    domain = Column(String, nullable=True)
-    timestamp = Column(DateTime, default=datetime.utcnow)
+    domain         = Column(String, nullable=True)
+    timestamp      = Column(DateTime, default=datetime.utcnow)
 
     exam = relationship("ExamSession", back_populates="violations")

@@ -1,11 +1,3 @@
-/**
- * extension/background.js  ← REPLACE your existing background.js
- *
- * Added: chrome.runtime.setUninstallURL + onSuspend detection
- * When the extension is removed or disabled during an active exam,
- * a violation is logged immediately to the backend.
- */
-
 const API_BASE = "http://localhost:8000";
 const ALARM_NAME = "focusflow-poll";
 
@@ -25,22 +17,21 @@ async function getToken() {
   return token ?? null;
 }
 
-function getClientId() {
-  return new Promise(resolve => {
-    chrome.storage.local.get("focusflow_client_id", ({ focusflow_client_id }) => {
-      if (focusflow_client_id) { resolve(focusflow_client_id); return; }
-      const id = crypto.randomUUID();
-      chrome.storage.local.set({ focusflow_client_id: id });
-      resolve(id);
-    });
-  });
+async function getClientId() {
+  const { focusflow_client_id } = await chrome.storage.local.get("focusflow_client_id");
+  if (focusflow_client_id) return focusflow_client_id;
+  const id = crypto.randomUUID();
+  await chrome.storage.local.set({ focusflow_client_id: id });
+  return id;
+}
+
+async function getStudentId() {
+  const { focusflow_student_id } = await chrome.storage.local.get("focusflow_student_id");
+  return focusflow_student_id ?? null;
 }
 
 function notify(title, message) {
-  chrome.notifications.create({
-    type: "basic", iconUrl: "icons/icon48.png",
-    title, message, priority: 2,
-  });
+  chrome.notifications.create({ type: "basic", iconUrl: "icons/icon48.png", title, message, priority: 2 });
 }
 
 function setBadge(text, color) {
@@ -54,23 +45,27 @@ function formatBadge(seconds) {
   return m >= 60 ? `${Math.floor(m / 60)}h` : `${m}m`;
 }
 
-// ── Report a violation to the backend ────────────────────────────────────────
 async function reportViolation(violationType, domain = null) {
-  const clientId = await getClientId();
+  const clientId  = await getClientId();
+  const studentId = await getStudentId();
   try {
     await fetch(`${API_BASE}/exam/violation`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ client_id: clientId, violation_type: violationType, domain }),
+      body: JSON.stringify({
+        client_id: clientId,
+        student_id: studentId,      // ← always included
+        violation_type: violationType,
+        domain,
+      }),
     });
   } catch { /* best-effort */ }
 }
 
-// ── Core poll ─────────────────────────────────────────────────────────────────
 async function poll() {
   const token = await getToken();
 
-  // 1. Exam mode check (public)
+  // 1. Exam mode
   const exam = await apiFetch("/exam/active");
 
   if (exam && exam.active) {
@@ -83,18 +78,23 @@ async function poll() {
     setBadge(formatBadge(exam.remaining_seconds), "#C8102E");
     if (!prev) notify("FocusFlow — Exam started", `${exam.duration_minutes}-minute exam is now active.`);
 
-    // Set uninstall URL so teacher sees the removal logged as a violation
-    const clientId = await getClientId();
+    // Set uninstall URL with student_id if available
+    const clientId  = await getClientId();
+    const studentId = await getStudentId();
+    const studentParam = studentId ? `&student_id=${encodeURIComponent(studentId)}` : "";
     chrome.runtime.setUninstallURL(
-      `${API_BASE}/exam/uninstall-ping?client_id=${clientId}&exam_id=${exam.exam_id}`
+      `${API_BASE}/exam/uninstall-ping?client_id=${clientId}&exam_id=${exam.exam_id}${studentParam}`
     );
     return;
   }
 
-  // Exam just ended — clear uninstall URL
+  // Exam just ended — clear student ID so next exam gets a fresh entry
   const wasExam = (await chrome.storage.local.get("examActive")).examActive;
   if (wasExam) {
-    await chrome.storage.local.set({ examActive: false, examData: null });
+    await chrome.storage.local.set({
+      examActive: false, examData: null,
+      focusflow_student_id: null,   // ← clear for next exam
+    });
     setBadge("", "#C8102E");
     chrome.runtime.setUninstallURL("");
     notify("FocusFlow — Exam ended", "The exam session has finished.");
@@ -122,8 +122,7 @@ async function poll() {
   if (!prev) notify("FocusFlow — Session started", `${session.planned_duration_minutes}-min focus session is now active.`);
 
   const startMs = new Date(session.start_time + "Z").getTime();
-  const remaining = session.planned_duration_minutes * 60 -
-    (Date.now() - startMs) / 1000 - (session.paused_total_seconds ?? 0);
+  const remaining = session.planned_duration_minutes * 60 - (Date.now() - startMs) / 1000 - (session.paused_total_seconds ?? 0);
   setBadge(formatBadge(remaining), "#4A8FE7");
 
   await chrome.storage.local.set({
@@ -132,20 +131,16 @@ async function poll() {
   });
 }
 
-// ── Extension suspend/disable detection ───────────────────────────────────────
-// Fires when Chrome is about to terminate the service worker (including when
-// the extension is disabled). We log a violation if an exam is active.
+// ── Suspend detection ─────────────────────────────────────────────────────────
 chrome.runtime.onSuspend.addListener(async () => {
   const { examActive, examData } = await chrome.storage.local.get(["examActive", "examData"]);
   if (!examActive || !examData) return;
-
-  const clientId = await getClientId();
-
-  // Fire-and-forget — we have very little time here
+  const clientId  = await getClientId();
+  const studentId = await getStudentId();
   navigator.sendBeacon(
     `${API_BASE}/exam/violation`,
     new Blob(
-      [JSON.stringify({ client_id: clientId, violation_type: "extension_removed", domain: null })],
+      [JSON.stringify({ client_id: clientId, student_id: studentId, violation_type: "extension_removed", domain: null })],
       { type: "application/json" }
     )
   );
@@ -163,7 +158,7 @@ async function ensureAlarm() {
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message.type === "CHECK_SESSION") {
     chrome.storage.local
-      .get(["sessionActive", "activeSession", "allowedDomains", "examActive", "examData"])
+      .get(["sessionActive","activeSession","allowedDomains","examActive","examData"])
       .then(sendResponse);
     return true;
   }
@@ -171,10 +166,17 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     chrome.storage.local.set({ token: message.token }).then(() => { poll(); sendResponse({ ok: true }); });
     return true;
   }
-  if (message.type === "LOGOUT") {
-    chrome.storage.local
-      .set({ token: null, sessionActive: false, activeSession: null, allowedDomains: [], examActive: false, examData: null })
+  if (message.type === "SET_STUDENT_ID") {
+    // Called from popup when student submits their ID
+    chrome.storage.local.set({ focusflow_student_id: message.studentId })
       .then(() => sendResponse({ ok: true }));
+    return true;
+  }
+  if (message.type === "LOGOUT") {
+    chrome.storage.local.set({
+      token: null, sessionActive: false, activeSession: null,
+      allowedDomains: [], examActive: false, examData: null,
+    }).then(() => sendResponse({ ok: true }));
     return true;
   }
   if (message.type === "FORCE_POLL") {
@@ -182,11 +184,14 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     return true;
   }
   if (message.type === "REPORT_VIOLATION") {
-    fetch(`${API_BASE}/exam/violation`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(message.payload),
-    }).then(() => sendResponse({ ok: true })).catch(() => sendResponse({ ok: false }));
+    // content.js sends violations here; background adds student_id before forwarding
+    getStudentId().then(studentId => {
+      fetch(`${API_BASE}/exam/violation`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ...message.payload, student_id: studentId }),
+      }).then(() => sendResponse({ ok: true })).catch(() => sendResponse({ ok: false }));
+    });
     return true;
   }
 });

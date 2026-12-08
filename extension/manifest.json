@@ -21,7 +21,7 @@
 
   "background": {
     "service_worker": "background.js",
-    "type": "module"
+    "scripts": ["background.js"]
   },
 
   "content_scripts": [
@@ -40,19 +40,19 @@
   ],
 
   "host_permissions": [
-    "http://localhost:8000/*",
-    "http://127.0.0.1:8000/*",
     "<all_urls>"
   ],
-
-  "declarative_net_request": {
-    "rule_resources": []
-  },
 
   "web_accessible_resources": [
     {
       "resources": ["blocked/blocked.html"],
       "matches": ["<all_urls>"]
     }
-  ]
+  ],
+
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "focusflow@example.com"
+    }
+  }
 }

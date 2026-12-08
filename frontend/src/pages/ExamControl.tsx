@@ -5,8 +5,9 @@ const BASE = import.meta.env.VITE_API_URL ?? "http://localhost:8000";
 function getToken() { return localStorage.getItem("focusflow_token") ?? ""; }
 
 interface ExamActive { active: boolean; exam_id?: string; duration_minutes?: number; start_time?: string; allowed_domains?: string[]; remaining_seconds?: number; }
-interface Violation { id: string; client_id: string; violation_type: string; domain: string | null; timestamp: string; }
-interface ExamStats { exam_id: string; duration_minutes: number; start_time: string; remaining_seconds: number; allowed_domains: string[]; total_violations: number; tab_switches: number; blocked_attempts: number; extension_removals: number; violations: Violation[]; supervisor_code: string; }
+interface Violation { id: string; client_id: string; student_id: string | null; violation_type: string; domain: string | null; timestamp: string; }
+interface StudentSummary { student_id: string; total: number; tab_switches: number; blocked_attempts: number; extension_removals: number; }
+interface ExamStats { exam_id: string; duration_minutes: number; start_time: string; remaining_seconds: number; allowed_domains: string[]; total_violations: number; tab_switches: number; blocked_attempts: number; extension_removals: number; violations: Violation[]; student_summary: StudentSummary[]; supervisor_code: string; }
 
 async function apiFetch(path: string, opts: RequestInit = {}) {
   const res = await fetch(`${BASE}${path}`, { ...opts, headers: { "Content-Type": "application/json", Authorization: `Bearer ${getToken()}`, ...((opts.headers as Record<string,string>) ?? {}) } });
@@ -28,9 +29,9 @@ function timeAgo(iso: string) {
 }
 
 const VIOLATION_STYLE: Record<string, { label: string; className: string }> = {
-  tab_switch:        { label: "Tab switch",         className: "bg-gold/20 text-gold" },
-  blocked_site:      { label: "Blocked site",        className: "bg-red/20 text-red" },
-  extension_removed: { label: "⚠ Extension removed", className: "bg-red/30 text-red font-bold" },
+  tab_switch:        { label: "Tab switch",          className: "bg-gold/20 text-gold" },
+  blocked_site:      { label: "Blocked site",         className: "bg-red/20 text-red" },
+  extension_removed: { label: "⚠ Extension removed",  className: "bg-red/30 text-red font-bold" },
 };
 
 export default function ExamControl() {
@@ -48,6 +49,7 @@ export default function ExamControl() {
   const [endCode, setEndCode]       = useState("");
   const [endError, setEndError]     = useState<string | null>(null);
   const [ending, setEnding]         = useState(false);
+  const [activeTab, setActiveTab]   = useState<"log" | "students">("students");
 
   async function refresh() {
     const active: ExamActive = await apiFetch("/exam/active");
@@ -103,15 +105,15 @@ export default function ExamControl() {
     <Layout>
       <h1 className="font-display text-3xl text-paper">Exam Mode</h1>
       <p className="mt-1 text-sm text-muted">
-        Start a supervised exam lockdown. Only the supervisor code can end it early.
-        Extension removal is automatically detected and logged.
+        Supervised exam lockdown with student ID tracking. Students must enter their ID in the extension before the exam counts their activity.
       </p>
 
+      {/* Supervisor code reveal */}
       {newCode && (
         <div className="mt-6 rounded-2xl border-2 border-blue bg-blue/10 p-5">
-          <p className="text-xs uppercase tracking-wider text-blue font-medium mb-2">Exam started — save this code now</p>
+          <p className="text-xs uppercase tracking-wider text-blue font-medium mb-2">Exam started — save this code</p>
           <p className="font-mono text-4xl font-bold text-paper tracking-widest">{newCode}</p>
-          <p className="mt-2 text-sm text-muted">You need this to end the exam early. Do not share it with students.</p>
+          <p className="mt-2 text-sm text-muted">Do not share with students. You need this to end the exam early.</p>
         </div>
       )}
 
@@ -180,7 +182,6 @@ export default function ExamControl() {
               <p className="text-xs uppercase tracking-wider text-muted">Blocked sites</p>
               <p className={`mt-2 font-mono text-3xl tabular-nums ${stats.blocked_attempts > 0 ? "text-red" : "text-paper"}`}>{stats.blocked_attempts}</p>
             </div>
-            {/* Extension removal card — highlighted prominently */}
             <div className={`rounded-2xl border px-5 py-4 ${stats.extension_removals > 0 ? "border-red/50 bg-red/10" : "border-surface-line bg-surface"}`}>
               <p className="text-xs uppercase tracking-wider text-muted">Ext. removed</p>
               <p className={`mt-2 font-mono text-3xl tabular-nums ${stats.extension_removals > 0 ? "text-red font-bold" : "text-paper"}`}>{stats.extension_removals}</p>
@@ -198,31 +199,80 @@ export default function ExamControl() {
             </div>
           </div>
 
-          {/* Violation log */}
-          <div className="rounded-2xl border border-surface-line bg-surface p-5">
-            <p className="font-display text-lg text-paper mb-3">
-              Violation log
-              <span className="ml-2 text-xs text-muted font-sans font-normal">auto-refreshes every 10s</span>
-            </p>
-            {stats.violations.length === 0 ? (
-              <p className="text-sm text-muted">No violations recorded — all clear.</p>
-            ) : (
-              <div className="divide-y divide-surface-line">
-                {stats.violations.map(v => {
-                  const style = VIOLATION_STYLE[v.violation_type] ?? { label: v.violation_type, className: "bg-surface-raised text-muted" };
-                  return (
-                    <div key={v.id} className={`flex items-center justify-between py-2.5 ${v.violation_type === "extension_removed" ? "bg-red/5 px-2 rounded-lg" : ""}`}>
-                      <div className="flex items-center gap-3">
-                        <span className={`rounded px-2 py-0.5 text-xs ${style.className}`}>{style.label}</span>
-                        <span className="font-mono text-xs text-muted">Student {v.client_id}</span>
-                        {v.domain && <span className="text-xs text-paper">{v.domain}</span>}
-                      </div>
-                      <span className="text-xs text-muted">{timeAgo(v.timestamp)}</span>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
+          {/* Tabs: Students / Full log */}
+          <div className="rounded-2xl border border-surface-line bg-surface overflow-hidden">
+            <div className="flex border-b border-surface-line">
+              <button onClick={() => setActiveTab("students")}
+                className={`flex-1 px-4 py-3 text-sm font-medium transition-colors ${activeTab === "students" ? "bg-surface-raised text-paper border-b-2 border-blue" : "text-muted hover:text-paper"}`}>
+                Per-student summary
+              </button>
+              <button onClick={() => setActiveTab("log")}
+                className={`flex-1 px-4 py-3 text-sm font-medium transition-colors ${activeTab === "log" ? "bg-surface-raised text-paper border-b-2 border-blue" : "text-muted hover:text-paper"}`}>
+                Full violation log
+                <span className="ml-2 text-xs text-muted font-normal">auto-refreshes every 10s</span>
+              </button>
+            </div>
+
+            <div className="p-5">
+              {/* ── PER-STUDENT TABLE ── */}
+              {activeTab === "students" && (
+                stats.student_summary.length === 0 ? (
+                  <p className="text-sm text-muted">No violations recorded yet — all students are clean.</p>
+                ) : (
+                  <table className="w-full text-sm">
+                    <thead>
+                      <tr className="text-left text-xs uppercase tracking-wider text-muted border-b border-surface-line">
+                        <th className="pb-2 pr-4">Student ID</th>
+                        <th className="pb-2 pr-4 text-center">Total</th>
+                        <th className="pb-2 pr-4 text-center">Tab switches</th>
+                        <th className="pb-2 pr-4 text-center">Blocked sites</th>
+                        <th className="pb-2 text-center">Ext. removed</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-surface-line">
+                      {stats.student_summary
+                        .sort((a, b) => b.total - a.total)
+                        .map(s => (
+                          <tr key={s.student_id} className={s.extension_removals > 0 ? "bg-red/5" : ""}>
+                            <td className="py-2.5 pr-4 font-mono text-paper font-medium">{s.student_id}</td>
+                            <td className={`py-2.5 pr-4 text-center font-mono font-bold ${s.total > 0 ? "text-red" : "text-paper"}`}>{s.total}</td>
+                            <td className={`py-2.5 pr-4 text-center font-mono ${s.tab_switches > 0 ? "text-gold" : "text-muted"}`}>{s.tab_switches}</td>
+                            <td className={`py-2.5 pr-4 text-center font-mono ${s.blocked_attempts > 0 ? "text-red" : "text-muted"}`}>{s.blocked_attempts}</td>
+                            <td className={`py-2.5 text-center font-mono ${s.extension_removals > 0 ? "text-red font-bold" : "text-muted"}`}>
+                              {s.extension_removals > 0 ? `⚠ ${s.extension_removals}` : s.extension_removals}
+                            </td>
+                          </tr>
+                        ))}
+                    </tbody>
+                  </table>
+                )
+              )}
+
+              {/* ── FULL VIOLATION LOG ── */}
+              {activeTab === "log" && (
+                stats.violations.length === 0 ? (
+                  <p className="text-sm text-muted">No violations recorded — all clear.</p>
+                ) : (
+                  <div className="divide-y divide-surface-line">
+                    {stats.violations.map(v => {
+                      const style = VIOLATION_STYLE[v.violation_type] ?? { label: v.violation_type, className: "bg-surface-raised text-muted" };
+                      return (
+                        <div key={v.id} className={`flex items-center justify-between py-2.5 ${v.violation_type === "extension_removed" ? "bg-red/5 px-2 rounded" : ""}`}>
+                          <div className="flex items-center gap-3 flex-wrap">
+                            <span className={`rounded px-2 py-0.5 text-xs ${style.className}`}>{style.label}</span>
+                            <span className="font-mono text-xs font-medium text-paper">
+                              {v.student_id ?? v.client_id}
+                            </span>
+                            {v.domain && <span className="text-xs text-muted">{v.domain}</span>}
+                          </div>
+                          <span className="text-xs text-muted shrink-0 ml-2">{timeAgo(v.timestamp)}</span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )
+              )}
+            </div>
           </div>
 
           {/* End exam */}

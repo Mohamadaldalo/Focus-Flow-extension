@@ -1,15 +1,4 @@
-"""
-backend/app/routers/presence.py  ← NEW FILE, create this
 
-Heartbeat and online-count endpoints for the live presence tracker.
-
-Flow:
-  1. Browser generates a UUID on first load (stored in localStorage as focusflow_client_id)
-  2. Every 30 seconds the frontend calls  POST /presence/heartbeat  with that client_id
-  3. The backend upserts the last_seen timestamp for that client_id
-  4. GET /presence/online  counts rows where last_seen > now - 120s  and returns the number
-  5. Old rows (> 5 minutes) are pruned on every heartbeat to keep the table clean
-"""
 from datetime import datetime, timedelta
 
 from fastapi import APIRouter, Depends
@@ -37,13 +26,15 @@ class OnlineResponse(BaseModel):
 
 @router.post("/heartbeat", status_code=204)
 def heartbeat(payload: HeartbeatRequest, db: Session = Depends(get_db)):
-    """
-    Called by the frontend every 30 seconds while the app is open.
-    No authentication required — presence is anonymous (client_id only).
-    """
     now = datetime.utcnow()
 
-    # Upsert: update last_seen if exists, insert if new
+    # Prune stale rows FIRST (never touches the row we're about to upsert)
+    cutoff = now - timedelta(seconds=PRUNE_AFTER_SECONDS)
+    db.query(models.OnlinePresence).filter(
+        models.OnlinePresence.last_seen < cutoff,
+        models.OnlinePresence.client_id != payload.client_id,
+    ).delete(synchronize_session=False)
+
     existing = db.get(models.OnlinePresence, payload.client_id)
     if existing:
         existing.last_seen = now
@@ -56,14 +47,11 @@ def heartbeat(payload: HeartbeatRequest, db: Session = Depends(get_db)):
             label=payload.label,
         ))
 
-    # Prune stale rows while we're here
-    cutoff = now - timedelta(seconds=PRUNE_AFTER_SECONDS)
-    db.query(models.OnlinePresence).filter(
-        models.OnlinePresence.last_seen < cutoff
-    ).delete(synchronize_session=False)
-
-    db.commit()
-
+    try:
+        db.commit()
+    except Exception:
+        # Two simultaneous first heartbeats from the same client → harmless
+        db.rollback()
 
 @router.get("/online", response_model=OnlineResponse)
 def online_count(db: Session = Depends(get_db)):
